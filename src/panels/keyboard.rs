@@ -91,8 +91,11 @@ fn show_layout_options(parent: Option<&gtk4::Window>) {
         );
     }
 
+    // AdwDialog defaults to its content's natural width. Without an explicit
+    // width the group is too narrow for this title and it gets ellipsized.
     let dialog = adw::Dialog::builder()
         .title("Additional Layout Options")
+        .content_width(420)
         .child(&group)
         .build();
     let close = gtk4::Button::builder()
