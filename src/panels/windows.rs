@@ -126,6 +126,14 @@ pub fn build() -> Panel {
     }
 }
 
+// Mutter expects a specific order on each side of the titlebar. The close
+// button belongs next to the window edge, while `appmenu` stays near the
+// center of the header bar. These lists mirror GNOME Tweaks so switching sides
+// produces the familiar layouts `close,minimize,maximize:` and
+// `:minimize,maximize,close` (with `appmenu` where it was originally).
+const LEFT_ORDER: [&str; 4] = ["close", "minimize", "maximize", "appmenu"];
+const RIGHT_ORDER: [&str; 4] = ["appmenu", "minimize", "maximize", "close"];
+
 fn split_layout(layout: &str) -> (Vec<String>, Vec<String>) {
     let (left, right) = layout.split_once(':').unwrap_or((layout, ""));
     let parse = |side: &str| -> Vec<String> {
@@ -137,18 +145,55 @@ fn split_layout(layout: &str) -> (Vec<String>, Vec<String>) {
     (parse(left), parse(right))
 }
 
+/// Sorts a side's buttons into the order Mutter expects on that side.
+/// Unknown buttons are kept, after the standard ones, in their existing order.
+fn sort_side(buttons: &mut [String], to_right: bool) {
+    let order = if to_right {
+        &RIGHT_ORDER
+    } else {
+        &LEFT_ORDER
+    };
+    buttons.sort_by_key(|button| {
+        order
+            .iter()
+            .position(|known| *known == button.as_str())
+            .unwrap_or(order.len())
+    });
+}
+
+fn join_layout(left: &[String], right: &[String]) -> String {
+    format!("{}:{}", left.join(","), right.join(","))
+}
+
+/// Returns which side holds the window buttons, using `close` as the marker.
+/// Layouts without a close button fall back to the populated side.
+fn buttons_on_right(layout: &str) -> bool {
+    let (left, right) = split_layout(layout);
+    if right.iter().any(|value| value == "close") {
+        return true;
+    }
+    if left.iter().any(|value| value == "close") {
+        return false;
+    }
+    if left.is_empty() {
+        !right.is_empty()
+    } else if right.is_empty() {
+        false
+    } else {
+        right.len() > left.len()
+    }
+}
+
 fn button_present(layout: &str, button: &str) -> bool {
     let (left, right) = split_layout(layout);
     left.iter().chain(&right).any(|value| value == button)
 }
 
-fn set_button_present(settings: &gio::Settings, button: &str, present: bool) {
-    let (mut left, mut right) = split_layout(&settings.string("button-layout"));
-    let target = if right.iter().any(|value| value == "close") {
-        &mut right
-    } else {
-        &mut left
-    };
+/// Adds or removes a button on its current side, restoring that side's order.
+fn with_button(layout: &str, button: &str, present: bool) -> String {
+    let (mut left, mut right) = split_layout(layout);
+    let to_right = buttons_on_right(layout);
+    let target = if to_right { &mut right } else { &mut left };
     if present {
         if !target.iter().any(|value| value == button) {
             target.push(button.to_owned());
@@ -156,10 +201,33 @@ fn set_button_present(settings: &gio::Settings, button: &str, present: bool) {
     } else {
         target.retain(|value| value != button);
     }
-    let _ = settings.set_string(
-        "button-layout",
-        &format!("{}:{}", left.join(","), right.join(",")),
-    );
+    sort_side(target, to_right);
+    join_layout(&left, &right)
+}
+
+fn set_button_present(settings: &gio::Settings, button: &str, present: bool) {
+    let layout = settings.string("button-layout");
+    let _ = settings.set_string("button-layout", &with_button(&layout, button, present));
+}
+
+/// Moves the window buttons (the side containing `close`) to the requested
+/// side, in that side's order. The other side is left alone: it normally holds
+/// the application menu, which belongs opposite the window controls.
+/// Returns `None` when the buttons are already on the requested side.
+fn with_placement(layout: &str, to_right: bool) -> Option<String> {
+    if buttons_on_right(layout) == to_right {
+        return None;
+    }
+    let (left, right) = split_layout(layout);
+    if to_right {
+        let mut moved = left;
+        sort_side(&mut moved, true);
+        Some(join_layout(&right, &moved))
+    } else {
+        let mut moved = right;
+        sort_side(&mut moved, false);
+        Some(join_layout(&moved, &left))
+    }
 }
 
 fn button_switch(
@@ -196,9 +264,7 @@ fn placement_row(settings: &gio::Settings) -> adw::ActionRow {
 
     let updating = Rc::new(Cell::new(false));
     let sync = clone!(#[weak] left, #[weak] right, #[strong] updating, move |settings: &gio::Settings| {
-        let (left_buttons, right_buttons) = split_layout(&settings.string("button-layout"));
-        let on_right = right_buttons.iter().any(|value| value == "close")
-            || (!left_buttons.is_empty() && right_buttons.is_empty());
+        let on_right = buttons_on_right(&settings.string("button-layout"));
         if on_right != right.is_active() {
             updating.set(true);
             right.set_active(on_right);
@@ -210,15 +276,9 @@ fn placement_row(settings: &gio::Settings) -> adw::ActionRow {
     settings.connect_changed(Some("button-layout"), move |settings, _| sync(settings));
 
     let move_buttons = clone!(#[strong] settings, move |to_right: bool| {
-        let (left_buttons, right_buttons) = split_layout(&settings.string("button-layout"));
-        if to_right && !left_buttons.is_empty() {
-            let mut all = left_buttons;
-            all.extend(right_buttons);
-            let _ = settings.set_string("button-layout", &format!(":{}", all.join(",")));
-        } else if !to_right && !right_buttons.is_empty() {
-            let mut all = right_buttons;
-            all.extend(left_buttons);
-            let _ = settings.set_string("button-layout", &format!("{}:", all.join(",")));
+        let layout = settings.string("button-layout");
+        if let Some(new_layout) = with_placement(&layout, to_right) {
+            let _ = settings.set_string("button-layout", &new_layout);
         }
     });
 
@@ -244,4 +304,90 @@ fn placement_row(settings: &gio::Settings) -> adw::ActionRow {
     let row = adw::ActionRow::builder().title("Placement").build();
     row.add_suffix(&container);
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_to_left_uses_close_minimize_maximize_order() {
+        // Ubuntu and GNOME's default layout, including the app menu button.
+        assert_eq!(
+            with_placement("appmenu:minimize,maximize,close", false),
+            Some("close,minimize,maximize:appmenu".to_owned())
+        );
+        assert_eq!(
+            with_placement(":minimize,maximize,close", false),
+            Some("close,minimize,maximize:".to_owned())
+        );
+        // A non-canonical order is normalized while moving.
+        assert_eq!(
+            with_placement("appmenu:maximize,close,minimize", false),
+            Some("close,minimize,maximize:appmenu".to_owned())
+        );
+    }
+
+    #[test]
+    fn moving_to_right_uses_minimize_maximize_close_order() {
+        assert_eq!(
+            with_placement("close,minimize,maximize:appmenu", true),
+            Some("appmenu:minimize,maximize,close".to_owned())
+        );
+        assert_eq!(
+            with_placement("close,minimize,maximize:", true),
+            Some(":minimize,maximize,close".to_owned())
+        );
+        assert_eq!(
+            with_placement("maximize,close,minimize:", true),
+            Some(":minimize,maximize,close".to_owned())
+        );
+    }
+
+    #[test]
+    fn placement_round_trip_restores_both_orders() {
+        let right = "appmenu:minimize,maximize,close";
+        let left = with_placement(right, false).unwrap();
+        assert_eq!(left, "close,minimize,maximize:appmenu");
+        assert_eq!(with_placement(&left, true).unwrap(), right);
+    }
+
+    #[test]
+    fn placement_preserves_optional_buttons() {
+        assert_eq!(
+            with_placement("appmenu:minimize,close", false),
+            Some("close,minimize:appmenu".to_owned())
+        );
+        assert_eq!(
+            with_placement("close,maximize:appmenu", true),
+            Some("appmenu:maximize,close".to_owned())
+        );
+    }
+
+    #[test]
+    fn no_op_when_buttons_are_already_on_that_side() {
+        assert_eq!(with_placement("appmenu:minimize,maximize,close", true), None);
+        assert_eq!(with_placement("close,minimize,maximize:", false), None);
+    }
+
+    #[test]
+    fn toggling_a_button_keeps_the_side_order() {
+        let right = "appmenu:minimize,maximize,close";
+        let without_minimize = with_button(right, "minimize", false);
+        assert_eq!(without_minimize, "appmenu:maximize,close");
+        assert_eq!(with_button(&without_minimize, "minimize", true), right);
+
+        let left = "close,minimize,maximize,appmenu:";
+        let without_maximize = with_button(left, "maximize", false);
+        assert_eq!(without_maximize, "close,minimize,appmenu:");
+        assert_eq!(with_button(&without_maximize, "maximize", true), left);
+    }
+
+    #[test]
+    fn placement_is_detected_from_close_or_the_populated_side() {
+        assert!(buttons_on_right("appmenu:minimize,maximize,close"));
+        assert!(!buttons_on_right("close,minimize,maximize:"));
+        assert!(buttons_on_right(":minimize,maximize"));
+        assert!(!buttons_on_right("minimize,maximize:"));
+    }
 }
