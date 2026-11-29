@@ -134,6 +134,17 @@ Set `RELEASE_TAG` to install a specific release:
 RELEASE_TAG=v1.1.0 bash scripts/install-local.sh
 ```
 
+## Development install from a checkout
+
+To test local builds without reinstalling a release, link the built binary and
+icons into `~/.local`. After that, a plain `cargo build` updates the launcher:
+
+```sh
+./install_local_sym_links.sh            # links target/debug/tweaksplus
+./install_local_sym_links.sh --release  # links target/release/tweaksplus
+./uninstall_local_sym_links.sh          # removes those links and the desktop entry
+```
+
 ## Updating the GitHub release
 
 Maintainers can rebuild the packages and refresh the release in one step:
